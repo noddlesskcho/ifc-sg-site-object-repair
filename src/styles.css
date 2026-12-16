@@ -1916,3 +1916,30 @@ pre {
 .stair-parent-field small[hidden] {
   display: none;
 }
+
+.reclass-request {
+  margin: 14px 0 0;
+  color: var(--muted, #64748b);
+  font-size: 0.92rem;
+}
+
+.text-link,
+button.text-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #1d4ed8;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+  box-shadow: none;
+  min-height: 0;
+}
+
+.text-link:hover,
+button.text-link:hover:not(:disabled) {
+  color: #1e40af;
+  background: none;
+}

@@ -64,6 +64,7 @@ interface ReclassState {
   propertyValue: string;
   preview?: ReclassifyPreview;
   previewPage: number;
+  previewDetails: boolean;
   answers: ReclassifyAnswers;
   result?: ReclassifyResult;
   batches: ReclassifyReport[];
@@ -71,7 +72,7 @@ interface ReclassState {
 }
 
 function emptyReclass(): ReclassState {
-  return { step: 0, selected: [], search: "", filters: {}, groupBy: "", page: 0, propertyName: "", propertyValue: "", previewPage: 0, answers: {}, batches: [] };
+  return { step: 0, selected: [], search: "", filters: {}, groupBy: "", page: 0, propertyName: "", propertyValue: "", previewPage: 0, previewDetails: false, answers: {}, batches: [] };
 }
 
 interface AppState {
@@ -721,8 +722,26 @@ function renderReclassTargetStep() {
       <span>${escapeHtml(option.entity)} | PredefinedType ${escapeHtml(option.subType.predefinedType)}${option.subType.objectType ? ` | ObjectType ${escapeHtml(option.subType.objectType)}` : ""}</span>
       <small>${option.properties.map((property) => `${escapeHtml(property.propertySet)}.${escapeHtml(property.name)}`).join(", ")}</small>
     </button>`).join("")}</div>
+    <p class="reclass-request">Need another element? <a class="text-link" href="${reclassRequestMailto()}">Request an element by email</a> and tell us what it is now and what it should become.</p>
     <div class="actions"><button class="secondary" data-reclass-step="0">${BackIcon()} Back</button></div>
   </div>`;
+}
+
+const RECLASS_REQUEST_EMAIL = "pnyxsg@gmail.com";
+
+function reclassRequestMailto() {
+  const subject = "Element Reclassify: request a new element";
+  const body = [
+    "Hello,",
+    "",
+    "Please add this element to Element Reclassify.",
+    "",
+    `Current IFC entity: ${state.reclass.entity ?? ""}`,
+    "Should become (component in the CX Pilot Mapping): ",
+    "Notes: ",
+    ""
+  ].join("\n");
+  return `mailto:${RECLASS_REQUEST_EMAIL}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
 }
 
 function reclassTarget() {
@@ -835,16 +854,21 @@ function renderReclassPreviewStep() {
       ${metric("Questions", String(preview.questions.length))}
       ${metric("Answers still needed", String(preview.unanswered.length))}
     </div>
-    <p class="muted">Main set ${escapeHtml(preview.mainSet)}, dimension set ${escapeHtml(preview.dimensionSet)}. Lengths stay in the file's unit (${escapeHtml(preview.lengthUnit)}). <span class="reclass-legend"><span class="state-changed">changed</span> <span class="state-new">new</span> <span class="state-kept">kept</span> <span class="state-question">needs an answer</span></span></p>
     ${renderReclassNotFixed(preview.notFixed)}
+    ${preview.elements.length ? `<p class="reclass-request"><button class="text-link" data-action="reclass-toggle-details">${state.reclass.previewDetails ? "Hide element details" : `Check element details (${preview.elements.length})`}</button></p>` : ""}
+    ${state.reclass.previewDetails ? renderReclassPreviewDetails(preview, shown, page, pages) : ""}
+    <div class="actions"><button class="secondary" data-reclass-step="2">${BackIcon()} Back to selection</button><button data-reclass-step="4" ${preview.elements.length ? "" : "disabled"}>Next: questions (${preview.questions.length}${required ? `, ${required} to answer` : ""})</button></div>
+  </div>`;
+}
+
+function renderReclassPreviewDetails(preview: ReclassifyPreview, shown: ReclassifyPreview["elements"], page: number, pages: number) {
+  return `<p class="muted">Main set ${escapeHtml(preview.mainSet)}, dimension set ${escapeHtml(preview.dimensionSet)}. Lengths stay in the file's unit (${escapeHtml(preview.lengthUnit)}). <span class="reclass-legend"><span class="state-changed">changed</span> <span class="state-new">new</span> <span class="state-kept">kept</span> <span class="state-question">needs an answer</span></span></p>
     ${shown.map((element, index) => `<details class="stair-disclosure reclass-element" ${index === 0 && page === 0 ? "open" : ""}>
       <summary><span class="chevron">${ChevronIcon()}</span>#${element.expressId} ${escapeHtml(element.name || "(no name)")} <small class="muted">${escapeHtml(element.globalId)}</small></summary>
       <div class="table-wrap"><table class="reclass-preview-table"><thead><tr><th>Existing</th><th>To be fixed / new</th></tr></thead>
       <tbody>${element.rows.map((row) => `<tr class="state-${row.state}"><td>${escapeHtml(row.existing)}</td><td>${escapeHtml(row.result)}</td></tr>`).join("")}</tbody></table></div>
     </details>`).join("")}
-    ${pages > 1 ? `<div class="reclass-pager"><button class="ghost" data-action="reclass-preview-prev" ${page === 0 ? "disabled" : ""}>Previous</button><span>Elements ${page * RECLASS_PREVIEW_PAGE_SIZE + 1}-${Math.min(preview.elements.length, (page + 1) * RECLASS_PREVIEW_PAGE_SIZE)} of ${preview.elements.length}</span><button class="ghost" data-action="reclass-preview-next" ${page >= pages - 1 ? "disabled" : ""}>Next</button></div>` : ""}
-    <div class="actions"><button class="secondary" data-reclass-step="2">${BackIcon()} Back to selection</button><button data-reclass-step="4" ${preview.elements.length ? "" : "disabled"}>Next: questions (${preview.questions.length}${required ? `, ${required} to answer` : ""})</button></div>
-  </div>`;
+    ${pages > 1 ? `<div class="reclass-pager"><button class="ghost" data-action="reclass-preview-prev" ${page === 0 ? "disabled" : ""}>Previous</button><span>Elements ${page * RECLASS_PREVIEW_PAGE_SIZE + 1}-${Math.min(preview.elements.length, (page + 1) * RECLASS_PREVIEW_PAGE_SIZE)} of ${preview.elements.length}</span><button class="ghost" data-action="reclass-preview-next" ${page >= pages - 1 ? "disabled" : ""}>Next</button></div>` : ""}`;
 }
 
 function renderReclassNotFixed(items: Array<{ expressId: number; name: string; reason: string }>) {
@@ -945,7 +969,7 @@ async function loadReclassRows() {
 async function runReclassPreview(step: number) {
   const r = state.reclass;
   if (!r.targetKey || !r.selected.length) return;
-  setReclass({ preview: undefined, step, previewPage: 0 }, { status: "processing", message: "Preparing the preview..." });
+  setReclass({ preview: undefined, step, previewPage: 0, previewDetails: false }, { status: "processing", message: "Preparing the preview..." });
   try {
     const preview = worker ? await worker.reclassPreview(state.sourceText, r.targetKey, r.selected, r.answers) : previewReclassify(state.sourceText, r.targetKey, r.selected, r.answers);
     setReclass({ preview }, { status: preview.notFixed.length ? "warning" : "waiting", message: `${preview.elements.length} element${preview.elements.length === 1 ? "" : "s"} ready. Check the preview, then answer the questions.` });
@@ -1102,6 +1126,7 @@ async function handleReclassAction(action: string) {
   if (action === "reclass-clear-filters") setReclass({ search: "", filters: {}, propertyName: "", propertyValue: "", page: 0 });
   if (action === "reclass-page-prev") setReclass({ page: Math.max(0, r.page - 1) });
   if (action === "reclass-page-next") setReclass({ page: r.page + 1 });
+  if (action === "reclass-toggle-details") setReclass({ previewDetails: !r.previewDetails });
   if (action === "reclass-preview-prev") setReclass({ previewPage: Math.max(0, r.previewPage - 1) });
   if (action === "reclass-preview-next") setReclass({ previewPage: r.previewPage + 1 });
   if (action === "reclass-preview") await runReclassPreview(3);
