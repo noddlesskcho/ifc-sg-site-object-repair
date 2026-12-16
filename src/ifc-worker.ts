@@ -2,6 +2,7 @@ import { IfcAPI, IFCSTAIRFLIGHT } from "web-ifc";
 import { LARGE_FILE_THRESHOLD_BYTES } from "./constants";
 import { checkRequiredProperties, inspectIfc, matchSpaces, repairIfc, validateRepairedIfc } from "./ifc-engine";
 import { analyseStairFlights, repairStairFlights, toleranceForUnit } from "./stair-engine";
+import { applyReclassify, listReclassifyElements, listReclassifyEntities, previewReclassify } from "./reclassify-engine";
 import type { RepairCategory, RepairSelection } from "./types";
 
 let ifcApi: IfcAPI | undefined;
@@ -10,7 +11,7 @@ let ifcApi: IfcAPI | undefined;
 // thread only sends it explicitly when it differs from what this worker already has.
 let lastInspectedText: string | undefined;
 let lastInspectedFileSize = 0;
-const SUPPORTED_MESSAGE_TYPES = new Set(["inspect", "match", "properties", "repair", "analyse-stairs", "repair-stairs"]);
+const SUPPORTED_MESSAGE_TYPES = new Set(["inspect", "match", "properties", "repair", "analyse-stairs", "repair-stairs", "reclass-entities", "reclass-elements", "reclass-preview", "reclass-apply"]);
 
 async function getIfcApi() {
   if (!ifcApi) {
@@ -139,12 +140,18 @@ function clusterHorizontalTriangles(triangles: Array<{ x: number; y: number; z: 
   return groups;
 }
 
-async function postRepairResult(id: number, result: import("./types").RepairResult | import("./types").StairRepairResult) {
+async function postRepairResult(id: number, result: import("./types").RepairResult | import("./types").StairRepairResult | import("./types").ReclassifyResult) {
   // Yield after the repair function returns so its large parse model can become collectible
   // before allocating the transferable output bytes.
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
   const bytes = new TextEncoder().encode(result.ifcText);
   postMessage({ id, ok: true, value: { ...result, ifcText: "", ifcBytes: bytes.buffer } }, [bytes.buffer]);
+}
+
+function currentText(payload: { text?: string }): string {
+  const text = payload.text ?? lastInspectedText;
+  if (text === undefined) throw new Error("No IFC file has been inspected yet.");
+  return text;
 }
 
 self.onmessage = async (event: MessageEvent) => {
@@ -199,7 +206,7 @@ self.onmessage = async (event: MessageEvent) => {
     if (type === "repair-stairs") {
       const text = payload.text ?? lastInspectedText;
       if (text === undefined) throw new Error("No IFC file has been inspected yet.");
-      const repaired = repairStairFlights(text, payload.filename, payload.analysis, lastInspectedFileSize >= LARGE_FILE_THRESHOLD_BYTES);
+      const repaired = repairStairFlights(text, payload.filename, payload.analysis, lastInspectedFileSize >= LARGE_FILE_THRESHOLD_BYTES, payload.userValues ?? {});
       if (lastInspectedFileSize < LARGE_FILE_THRESHOLD_BYTES) {
         await reopenWithWebIfc(repaired.ifcText);
         repaired.report.validation.checks.push("Output reopened successfully with web-ifc/WebAssembly.");
@@ -207,6 +214,33 @@ self.onmessage = async (event: MessageEvent) => {
         repaired.report.validation.checks.push("Large-file mode used STEP parser validation without simultaneously opening a WebIFC model.");
       }
       await postRepairResult(id, repaired);
+    }
+
+    if (type === "reclass-entities") {
+      postMessage({ id, ok: true, value: listReclassifyEntities(currentText(payload)) });
+    }
+
+    if (type === "reclass-elements") {
+      postMessage({ id, ok: true, value: listReclassifyElements(currentText(payload), payload.entity) });
+    }
+
+    if (type === "reclass-preview") {
+      postMessage({ id, ok: true, value: previewReclassify(currentText(payload), payload.targetKey, payload.expressIds, payload.answers) });
+    }
+
+    if (type === "reclass-apply") {
+      const text = currentText(payload);
+      const result = applyReclassify(text, payload.filename, payload.targetKey, payload.expressIds, payload.answers);
+      if (result.report.validation.passed && result.report.converted.length) {
+        if (lastInspectedFileSize < LARGE_FILE_THRESHOLD_BYTES) {
+          await reopenWithWebIfc(result.ifcText);
+          result.report.validation.checks.push("Output reopened successfully with web-ifc/WebAssembly.");
+        }
+        // The fixed file becomes the working file, so the next batch starts from it.
+        lastInspectedText = result.ifcText;
+        result.inspection = inspectIfc(result.ifcText, payload.filename, new TextEncoder().encode(result.ifcText).length);
+      }
+      await postRepairResult(id, result);
     }
   } catch (error) {
     postMessage({ id, ok: false, error: error instanceof Error ? error.message : String(error) });

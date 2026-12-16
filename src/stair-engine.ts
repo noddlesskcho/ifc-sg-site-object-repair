@@ -1,4 +1,5 @@
 import { makeIfcGuid } from "./ifc-engine";
+import { mappingPropertySet } from "./mapping";
 import { formatRefList, nextStepId, parseEnum, parseRef, parseRefList, parseStep, parseTypedValue, quoteStep, serializeStep, splitStepArgs, unquoteStep } from "./step-parser";
 import type {
   StairAnalysisResult,
@@ -19,12 +20,18 @@ import type {
 type StepModel = ReturnType<typeof parseStep>;
 type StepRecord = StepModel["records"] extends Map<number, infer T> ? T : never;
 
-const INHERITED_PROPERTIES: Array<{ name: StairInheritedPropertyName; defaultPropertySet: string }> = [
-  { name: "Status", defaultPropertySet: "Pset_StairFlightCommon" },
-  { name: "ConstructionMethod", defaultPropertySet: "SGPset_StairFlight" },
-  { name: "MaterialGrade", defaultPropertySet: "SGPset_StairFlight" },
-  { name: "AmendmentStatus", defaultPropertySet: "SGPset_StairFlight" }
-];
+// Target property sets come from the CX Pilot Mapping (IfcStairFlight rows of "Staircase").
+const INHERITED_PROPERTIES: Array<{ name: StairInheritedPropertyName; defaultPropertySet: string }> = (
+  [
+    ["Status", "SGPset_StairFlight"],
+    ["ConstructionMethod", "SGPset_StairFlight"],
+    ["MaterialGrade", "SGPset_Material"],
+    ["AmendmentStatus", "SGPset_StairFlight"]
+  ] as Array<[StairInheritedPropertyName, string]>
+).map(([name, fallback]) => ({ name, defaultPropertySet: mappingPropertySet("IfcStairFlight", name, fallback, "Staircase") }));
+
+/** Values the user typed for a parent stair that has no value of its own, keyed by parent IfcStair id. */
+export type StairUserValues = Record<number, Partial<Record<StairInheritedPropertyName, string>>>;
 
 // Archicad writes "-" when a classification property is left empty; it carries no value to keep.
 const PLACEHOLDER_TEXT_VALUES = new Set(["", "-", "--"]);
@@ -203,14 +210,37 @@ export function stairRepairPreconditionError(analysis: StairAnalysisResult): str
 
 export function flightHasRepairWork(flight: StairFlightAnalysis): boolean {
   if (flight.status === "Blocked" || flight.status === "Conflict") return false;
-  return flight.repairableFields.length > 0 || flight.inheritedProperties.some((property) => property.action === "Inherit");
+  return flight.repairableFields.length > 0 || flight.inheritedProperties.some((property) => property.action === "Inherit" || property.action === "Move to Mapping Set");
+}
+
+/** Parent stairs whose flights need a value the parent does not have; the user may type one in. */
+export function stairMissingParentValues(analysis: StairAnalysisResult): Array<{ parentId: number; parentName: string; flightCount: number; properties: StairInheritedPropertyName[] }> {
+  const byParent = new Map<number, { parentId: number; parentName: string; flights: Set<number>; properties: Set<StairInheritedPropertyName> }>();
+  for (const flight of analysis.flights) {
+    if (flight.status === "Blocked" || flight.status === "Conflict" || flight.parentStairId === undefined) continue;
+    for (const property of flight.inheritedProperties) {
+      if (property.action !== "Parent Missing" || property.existingValue !== undefined) continue;
+      const entry = byParent.get(flight.parentStairId) ?? { parentId: flight.parentStairId, parentName: flight.parentStairName, flights: new Set(), properties: new Set() };
+      entry.flights.add(flight.expressId);
+      entry.properties.add(property.name);
+      byParent.set(flight.parentStairId, entry);
+    }
+  }
+  const order = INHERITED_PROPERTIES.map((item) => item.name);
+  return [...byParent.values()].map((entry) => ({
+    parentId: entry.parentId,
+    parentName: entry.parentName,
+    flightCount: entry.flights.size,
+    properties: order.filter((name) => entry.properties.has(name))
+  }));
 }
 
 export function repairStairFlights(
   text: string,
   filename: string,
   analysis: StairAnalysisResult,
-  largeFileMode = false
+  largeFileMode = false,
+  userValues: StairUserValues = {}
 ): StairRepairResult {
   const preconditionError = stairRepairPreconditionError(analysis);
   if (preconditionError) throw new Error(preconditionError);
@@ -247,33 +277,36 @@ export function repairStairFlights(
       if (writeMissingFlightProperty(model, pset, field, result.value, () => nextId++)) propertyValuesWritten += 1;
     }
     for (const property of flight.inheritedProperties) {
-      if (property.action !== "Inherit" || property.parentPropertyId === undefined || flight.parentStairId === undefined) continue;
-      const source = model.records.get(property.parentPropertyId);
-      if (!source) continue;
-      const pset = getOrCreateFlightPropertySet(model, psetIndex, psetRelations, record.id, record.args[1] ?? "$", () => nextId++, property.propertySet);
-      const copyId = nextId++;
-      // A copy, never a shared reference: the parent's property instance must stay untouched.
-      model.records.set(copyId, { id: copyId, entity: source.entity, args: [...source.args], raw: "" });
-      const propertyIds = parseRefList(pset.args[4] ?? "()");
-      // Match the placeholder by name: a detached set holds copies with new ids.
-      const placeholderIndex = propertyIds.findIndex((id) => {
-        const existing = model.records.get(id);
-        return (existing?.entity === "IFCPROPERTYSINGLEVALUE" || existing?.entity === "IFCPROPERTYENUMERATEDVALUE")
-          && unquoteStep(existing.args[0] ?? "") === property.name
-          && propertyTextValue(existing) === undefined;
-      });
-      if (placeholderIndex >= 0) propertyIds[placeholderIndex] = copyId;
-      else propertyIds.push(copyId);
-      pset.args[4] = formatRefList(propertyIds);
-      propertyChanges.push({
-        expressId: record.id,
-        name: flight.name,
-        propertySet: property.propertySet,
-        property: property.name,
-        oldValue: property.existingValue ?? "Missing",
-        newValue: property.parentValue ?? "",
-        parentStairId: flight.parentStairId
-      });
+      if (flight.parentStairId === undefined) continue;
+      const allocate = () => nextId++;
+      const ownerHistory = record.args[1] ?? "$";
+      if (property.action === "Inherit" && property.parentPropertyId !== undefined) {
+        const source = model.records.get(property.parentPropertyId);
+        if (!source) continue;
+        const pset = getOrCreateFlightPropertySet(model, psetIndex, psetRelations, record.id, ownerHistory, allocate, property.propertySet);
+        // A copy, never a shared reference: the parent's property instance must stay untouched.
+        placeProperty(model, pset, property.name, labelCopyArgs(source, property.name), allocate);
+        propertyChanges.push({ expressId: record.id, name: flight.name, propertySet: property.propertySet, property: property.name, oldValue: property.existingValue ?? "Missing", newValue: property.parentValue ?? "", parentStairId: flight.parentStairId, source: "parent" });
+        continue;
+      }
+      if (property.action === "Move to Mapping Set" && property.existingPropertyId !== undefined && property.existingPropertySet && property.existingValue !== undefined) {
+        const source = model.records.get(property.existingPropertyId);
+        if (!source) continue;
+        const args = labelCopyArgs(source, property.name);
+        const target = getOrCreateFlightPropertySet(model, psetIndex, psetRelations, record.id, ownerHistory, allocate, property.propertySet);
+        placeProperty(model, target, property.name, args, allocate);
+        // The old set may be shared; take the flight's own copy before removing the moved value from it.
+        const from = getOrCreateFlightPropertySet(model, psetIndex, psetRelations, record.id, ownerHistory, allocate, property.existingPropertySet);
+        removeNamedValue(model, psetIndex, psetRelations, record.id, from, property.name, property.existingValue, deleted);
+        propertyChanges.push({ expressId: record.id, name: flight.name, propertySet: property.propertySet, property: property.name, oldValue: property.existingValue, newValue: property.existingValue, parentStairId: flight.parentStairId, source: "moved", fromPropertySet: property.existingPropertySet });
+        continue;
+      }
+      const typed = userValues[flight.parentStairId]?.[property.name]?.trim();
+      if (property.action === "Parent Missing" && property.existingValue === undefined && typed) {
+        const pset = getOrCreateFlightPropertySet(model, psetIndex, psetRelations, record.id, ownerHistory, allocate, property.propertySet);
+        placeProperty(model, pset, property.name, [quoteStep(property.name), "$", `IFCLABEL(${quoteStep(typed)})`, "$"], allocate);
+        propertyChanges.push({ expressId: record.id, name: flight.name, propertySet: property.propertySet, property: property.name, oldValue: "Missing", newValue: typed, parentStairId: flight.parentStairId, source: "user" });
+      }
     }
   }
 
@@ -342,6 +375,58 @@ function getOrCreateFlightPropertySet(
   psetIndex.set(flightId, [...(psetIndex.get(flightId) ?? []), psetId]);
   psetRelations.set(psetId, [relationId]);
   return pset;
+}
+
+/** Single-value arguments for a copy of a property; an enumerated value becomes a Label with the same text. */
+function labelCopyArgs(source: StepRecord, name: string): string[] {
+  if (source.entity === "IFCPROPERTYSINGLEVALUE") return [...source.args];
+  const text = propertyTextValue(source) ?? "";
+  return [quoteStep(name), "$", `IFCLABEL(${quoteStep(text)})`, "$"];
+}
+
+/** Put a new single value in the set, replacing an empty placeholder of the same name if there is one. */
+function placeProperty(model: StepModel, pset: StepRecord, name: string, args: string[], allocateId: () => number) {
+  const copyId = allocateId();
+  model.records.set(copyId, { id: copyId, entity: "IFCPROPERTYSINGLEVALUE", args, raw: "" });
+  const propertyIds = parseRefList(pset.args[4] ?? "()");
+  // Match the placeholder by name: a detached set holds copies with new ids.
+  const placeholderIndex = propertyIds.findIndex((id) => {
+    const existing = model.records.get(id);
+    return (existing?.entity === "IFCPROPERTYSINGLEVALUE" || existing?.entity === "IFCPROPERTYENUMERATEDVALUE")
+      && unquoteStep(existing.args[0] ?? "") === name
+      && propertyTextValue(existing) === undefined;
+  });
+  if (placeholderIndex >= 0) propertyIds[placeholderIndex] = copyId;
+  else propertyIds.push(copyId);
+  pset.args[4] = formatRefList(propertyIds);
+}
+
+/** Remove a moved value from the flight's own copy of its old set; an emptied set and its link are removed too. */
+function removeNamedValue(
+  model: StepModel,
+  psetIndex: Map<number, number[]>,
+  psetRelations: Map<number, number[]>,
+  flightId: number,
+  pset: StepRecord,
+  name: string,
+  value: string,
+  deleted: Set<number>
+) {
+  const propertyIds = parseRefList(pset.args[4] ?? "()");
+  const index = propertyIds.findIndex((id) => {
+    const property = model.records.get(id);
+    return property !== undefined && unquoteStep(property.args[0] ?? "") === name && propertyTextValue(property) === value;
+  });
+  if (index < 0) return;
+  propertyIds.splice(index, 1);
+  if (propertyIds.length) {
+    pset.args[4] = formatRefList(propertyIds);
+    return;
+  }
+  // IfcPropertySet needs at least one property: drop the empty set and its link to this flight.
+  deleted.add(pset.id);
+  for (const relationId of psetRelations.get(pset.id) ?? []) deleted.add(relationId);
+  psetIndex.set(flightId, (psetIndex.get(flightId) ?? []).filter((id) => id !== pset.id));
 }
 
 function buildPropertyRelationIndex(model: StepModel): Map<number, number[]> {
@@ -898,17 +983,22 @@ function propertyTextValue(property: StepRecord): string | undefined {
 function analyseInheritedProperties(flightPsets: number[], parentValues: InheritedValues, model: StepModel): StairInheritedProperty[] {
   return INHERITED_PROPERTIES.map(({ name, defaultPropertySet }) => {
     const parent = parentValues[name];
-    const existing = findNamedProperty(flightPsets, model, name);
+    const found = findNamedProperties(flightPsets, model, name);
+    // A value in the set the mapping names wins; a value elsewhere is moved there.
+    const inTarget = found.find((item) => item.propertySet === defaultPropertySet && item.value !== undefined);
+    const existing = inTarget ?? found.find((item) => item.value !== undefined) ?? found[0];
     const result: StairInheritedProperty = {
       name,
-      propertySet: existing?.propertySet ?? defaultPropertySet,
+      propertySet: defaultPropertySet,
       parentValue: parent?.value,
       parentPropertyId: parent?.value === undefined ? undefined : parent.property.id,
       existingValue: existing?.value,
       existingPropertyId: existing?.property.id,
+      existingPropertySet: existing?.propertySet,
       action: "Inherit"
     };
-    if (parent?.value === undefined) result.action = "Parent Missing";
+    if (existing?.value !== undefined && existing.propertySet !== defaultPropertySet) result.action = "Move to Mapping Set";
+    else if (parent?.value === undefined) result.action = "Parent Missing";
     else if (existing?.value === undefined) result.action = "Inherit";
     else if (existing.value.toUpperCase() === parent.value.toUpperCase()) result.action = "Already Matches";
     else result.action = "Kept (differs from parent)";
@@ -922,7 +1012,12 @@ function validateInheritedProperties(model: StepModel, changes: StairRepairResul
   for (const change of changes) {
     const inSet = findNamedProperties(psets.get(change.expressId) ?? [], model, change.property).filter((item) => item.propertySet === change.propertySet);
     if (inSet.length !== 1 || inSet[0].value !== change.newValue) {
-      errors.push(`#${change.expressId} ${change.property} was not copied from parent stair #${change.parentStairId} correctly.`);
+      const how = change.source === "user" ? "written from the value you entered" : change.source === "moved" ? `moved from ${change.fromPropertySet}` : `copied from parent stair #${change.parentStairId}`;
+      errors.push(`#${change.expressId} ${change.property} was not ${how} correctly.`);
+    }
+    if (change.source === "moved") {
+      const left = findNamedProperties(psets.get(change.expressId) ?? [], model, change.property).filter((item) => item.propertySet === change.fromPropertySet && item.value === change.newValue);
+      if (left.length) errors.push(`#${change.expressId} ${change.property} is still in ${change.fromPropertySet} after moving it to ${change.propertySet}.`);
     }
   }
   return errors;

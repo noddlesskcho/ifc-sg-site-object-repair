@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { analyseStairFlights, flightHasRepairWork, repairStairFlights, stairRepairPreconditionError, toleranceForUnit } from "../src/stair-engine";
+import { analyseStairFlights, flightHasRepairWork, repairStairFlights, stairMissingParentValues, stairRepairPreconditionError, toleranceForUnit } from "../src/stair-engine";
 import { nextStepId } from "../src/step-parser";
 import type { StairGeometryEvidence } from "../src/types";
 
@@ -193,7 +193,7 @@ describe("IfcStairFlight analysis", () => {
     expect(repaired.ifcText).toContain("'FLIGHT-TAG',6,5,175.,275.,.NOTDEFINED.");
   });
 
-  it("extends an existing flight property set without replacing its properties", () => {
+  it("extends an existing flight property set and moves Status to the set the mapping names", () => {
     const statusOnly = stairIfc.replace(
       "ENDSEC;\nEND-ISO-10303-21;",
       `#56= IFCPROPERTYSINGLEVALUE('Status',$,IFCLABEL('EXISTING'),$);
@@ -206,8 +206,11 @@ END-ISO-10303-21;`
     const repaired = repairStairFlights(statusOnly, "StatusOnly.ifc", analysis);
     expect(repaired.report.fieldsWritten).toBe(4);
     expect(repaired.report.propertyValuesWritten).toBe(4);
-    expect(repaired.ifcText).toContain("IFCPROPERTYSINGLEVALUE('Status',$,IFCLABEL('EXISTING'),$)");
-    expect(repaired.ifcText).toMatch(/IFCPROPERTYSET\('STATUS_PSET',#2,'Pset_StairFlightCommon',\$,\(#56,#\d+,#\d+,#\d+,#\d+\)\)/);
+    // The mapping puts IfcStairFlight Status in SGPset_StairFlight: the value is moved there, not lost.
+    expect(repaired.ifcText).toMatch(/IFCPROPERTYSET\('STATUS_PSET',#2,'Pset_StairFlightCommon',\$,\(#\d+,#\d+,#\d+,#\d+\)\)/);
+    expect(repaired.ifcText).not.toMatch(/'Pset_StairFlightCommon',\$,\(#56/);
+    expect(repaired.ifcText).toMatch(/IFCPROPERTYSET\('[^']+',#2,'SGPset_StairFlight',\$,\(#\d+\)\)/);
+    expect(repaired.report.propertyChanges).toContainEqual(expect.objectContaining({ property: "Status", propertySet: "SGPset_StairFlight", newValue: "EXISTING", source: "moved", fromPropertySet: "Pset_StairFlightCommon" }));
     expect(repaired.report.validation.passed).toBe(true);
   });
 
@@ -332,7 +335,10 @@ END-ISO-10303-21;`
     const inherited = Object.fromEntries(analysis.flights[0].inheritedProperties.map((property) => [property.name, property]));
     expect(inherited.ConstructionMethod.action).toBe("Inherit");
     expect(inherited.ConstructionMethod.propertySet).toBe("SGPset_StairFlight");
-    expect(inherited.Status.propertySet).toBe("Pset_StairFlightCommon");
+    // Property sets follow the CX Pilot Mapping.
+    expect(inherited.Status.propertySet).toBe("SGPset_StairFlight");
+    expect(inherited.MaterialGrade.propertySet).toBe("SGPset_Material");
+    expect(inherited.AmendmentStatus.propertySet).toBe("SGPset_StairFlight");
 
     const repaired = repairStairFlights(withParentProperties, "Inherit.ifc", analysis);
     expect(repaired.report.validation.passed).toBe(true);
@@ -343,6 +349,31 @@ END-ISO-10303-21;`
     expect(repaired.ifcText).toContain("#74= IFCPROPERTYSET('SG_STAIR',#2,'SGPset_Stair',$,(#70,#71,#72,#73));");
     expect(repaired.ifcText).not.toContain("#77= IFCPROPERTYSET('SG_FLIGHT',#2,'SGPset_StairFlight',$,(#76");
     expect(repaired.ifcText).toMatch(/IFCPROPERTYENUMERATEDVALUE\('Status',\$,\(IFCLABEL\('EXISTING'\)\),\$\)/);
+    // The parent's enumerated Status reaches the flight as a Label with the same text.
+    expect(repaired.ifcText).toContain("IFCPROPERTYSINGLEVALUE('Status',$,IFCLABEL('EXISTING'),$);");
+    expect(repaired.ifcText).toMatch(/IFCPROPERTYSET\('[^']+',#2,'SGPset_Material',\$,\(#\d+\)\)/);
+  });
+
+  it("writes a value the user typed when the parent stair has none", () => {
+    const analysis = analyseStairFlights(stairIfc, "Stairs.ifc", [geometry]);
+    expect(stairMissingParentValues(analysis)).toEqual([
+      { parentId: 30, parentName: "ST01", flightCount: 1, properties: ["Status", "ConstructionMethod", "MaterialGrade", "AmendmentStatus"] }
+    ]);
+    const repaired = repairStairFlights(stairIfc, "Stairs.ifc", analysis, false, { 30: { ConstructionMethod: "PC", MaterialGrade: " " } });
+    expect(repaired.report.validation.passed).toBe(true);
+    expect(repaired.report.propertyChanges).toEqual([expect.objectContaining({ property: "ConstructionMethod", propertySet: "SGPset_StairFlight", newValue: "PC", source: "user" })]);
+    expect(repaired.ifcText).toContain("IFCPROPERTYSINGLEVALUE('ConstructionMethod',$,IFCLABEL('PC'),$)");
+    expect(repaired.ifcText).not.toContain("'MaterialGrade'");
+  });
+
+  it("never lets a typed value replace a value the flight already has", () => {
+    const differs = withParentProperties.replace("#71= IFCPROPERTYSINGLEVALUE('ConstructionMethod',$,IFCLABEL('Cast in-situ'),$);", "#71= IFCPROPERTYSINGLEVALUE('ConstructionMethod',$,IFCLABEL('-'),$);")
+      .replace("#76= IFCPROPERTYSINGLEVALUE('ConstructionMethod',$,IFCLABEL('-'),$);", "#76= IFCPROPERTYSINGLEVALUE('ConstructionMethod',$,IFCLABEL('Precast'),$);");
+    const analysis = analyseStairFlights(differs, "Differs.ifc", [geometry]);
+    expect(stairMissingParentValues(analysis)).toEqual([]);
+    const repaired = repairStairFlights(differs, "Differs.ifc", analysis, false, { 30: { ConstructionMethod: "PC" } });
+    expect(repaired.ifcText).toContain("IFCLABEL('Precast')");
+    expect(repaired.ifcText).not.toContain("IFCLABEL('PC')");
   });
 
   it("keeps a child value that differs from the parent and reports it", () => {
@@ -366,7 +397,7 @@ END-ISO-10303-21;`
     expect(repaired.ifcText).toMatch(/IFCRELDEFINESBYPROPERTIES\('[^']+',#2,\$,\$,\(#31\),#\d+\);/);
   });
 
-  it("keeps a real child value found in a second property set instead of filling the placeholder", () => {
+  it("moves a real child value found in another property set into the mapping's set instead of copying the parent", () => {
     const twoSets = withParentProperties.replace(
       "ENDSEC;\nEND-ISO-10303-21;",
       `#90= IFCPROPERTYSINGLEVALUE('ConstructionMethod',$,IFCLABEL('Precast'),$);
@@ -377,7 +408,14 @@ END-ISO-10303-21;`
     );
     const analysis = analyseStairFlights(twoSets, "TwoSets.ifc", [geometry]);
     const constructionMethod = analysis.flights[0].inheritedProperties.find((property) => property.name === "ConstructionMethod");
-    expect(constructionMethod).toMatchObject({ action: "Kept (differs from parent)", existingValue: "Precast" });
+    expect(constructionMethod).toMatchObject({ action: "Move to Mapping Set", existingValue: "Precast", existingPropertySet: "Other_Pset" });
+    const repaired = repairStairFlights(twoSets, "TwoSets.ifc", analysis);
+    expect(repaired.report.validation.passed).toBe(true);
+    // Precast replaces the "-" placeholder in SGPset_StairFlight; the emptied Other_Pset and its link go.
+    expect(repaired.ifcText).toMatch(/#77= IFCPROPERTYSET\('SG_FLIGHT',#2,'SGPset_StairFlight',\$,\(#\d+,/);
+    expect(repaired.ifcText).toContain("IFCPROPERTYSINGLEVALUE('ConstructionMethod',$,IFCLABEL('Precast'),$)");
+    expect(repaired.ifcText).not.toContain("'Other_Pset'");
+    expect(repaired.ifcText).not.toContain("OTHER_REL");
   });
 
   it("does not count a landing joint face as an extra step when the parent has no riser height", () => {
