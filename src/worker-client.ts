@@ -1,4 +1,5 @@
-import type { IfcInspection, MatchResult, PropertyCheckResult, RepairCategory, RepairResult, RepairSelection, SpaceInfo, StairAnalysisResult, StairRepairResult } from "./types";
+import type { IfcInspection, MatchResult, ReclassifyAnswers, ReclassifyElementRow, ReclassifyEntityCount, ReclassifyPreview, ReclassifyResult, PropertyCheckResult, RepairCategory, RepairResult, RepairSelection, SpaceInfo, StairAnalysisResult, StairRepairResult } from "./types";
+import type { StairUserValues } from "./stair-engine";
 
 type WorkerRequest =
   | { type: "inspect"; payload: { bytes: ArrayBuffer; filename: string; fileSize: number } }
@@ -9,7 +10,11 @@ type WorkerRequest =
   | { type: "properties"; payload: { text?: string; selections: RepairSelection[] } }
   | { type: "repair"; payload: { text?: string; filename: string; selections: RepairSelection[]; warningsAccepted: boolean } }
   | { type: "analyse-stairs"; payload: { text?: string; filename: string } }
-  | { type: "repair-stairs"; payload: { text?: string; filename: string; analysis: StairAnalysisResult } };
+  | { type: "repair-stairs"; payload: { text?: string; filename: string; analysis: StairAnalysisResult; userValues: StairUserValues } }
+  | { type: "reclass-entities"; payload: { text?: string } }
+  | { type: "reclass-elements"; payload: { text?: string; entity: string } }
+  | { type: "reclass-preview"; payload: { text?: string; targetKey: string; expressIds: number[]; answers: ReclassifyAnswers } }
+  | { type: "reclass-apply"; payload: { text?: string; filename: string; targetKey: string; expressIds: number[]; answers: ReclassifyAnswers } };
 
 const WORKER_TEXT_HANDLE = "__IFC_SOURCE_HELD_BY_WORKER__";
 
@@ -65,8 +70,24 @@ export class IfcWorkerClient {
     return this.call<StairAnalysisResult>({ type: "analyse-stairs", payload: { text: this.textForWorker(text), filename } });
   }
 
-  repairStairs(text: string, filename: string, analysis: StairAnalysisResult) {
-    return this.call<StairRepairResult>({ type: "repair-stairs", payload: { text: this.textForWorker(text), filename, analysis } });
+  repairStairs(text: string, filename: string, analysis: StairAnalysisResult, userValues: StairUserValues = {}) {
+    return this.call<StairRepairResult>({ type: "repair-stairs", payload: { text: this.textForWorker(text), filename, analysis, userValues } });
+  }
+
+  reclassEntities(text: string) {
+    return this.call<ReclassifyEntityCount[]>({ type: "reclass-entities", payload: { text: this.textForWorker(text) } });
+  }
+
+  reclassElements(text: string, entity: string) {
+    return this.call<ReclassifyElementRow[]>({ type: "reclass-elements", payload: { text: this.textForWorker(text), entity } });
+  }
+
+  reclassPreview(text: string, targetKey: string, expressIds: number[], answers: ReclassifyAnswers) {
+    return this.call<ReclassifyPreview>({ type: "reclass-preview", payload: { text: this.textForWorker(text), targetKey, expressIds, answers } });
+  }
+
+  reclassApply(text: string, filename: string, targetKey: string, expressIds: number[], answers: ReclassifyAnswers) {
+    return this.call<ReclassifyResult>({ type: "reclass-apply", payload: { text: this.textForWorker(text), filename, targetKey, expressIds, answers } });
   }
 
   private textForWorker(text: string): string | undefined {

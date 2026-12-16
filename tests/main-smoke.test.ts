@@ -7,6 +7,6 @@ describe("browser startup", () => {
     expect(document.querySelector("h1")?.textContent).toBe("ArchiCAD IFC Repair Tool");
     expect(document.querySelector(".subtitle")?.textContent).toContain("from Archicad models");
     expect(document.querySelector("#file")).toBeFalsy();
-    expect(document.querySelectorAll(".mode-choice")).toHaveLength(2);
+    expect([...document.querySelectorAll(".mode-choice strong")].map((item) => item.textContent)).toEqual(["Fix Missing IFC Information", "Fix Missing IfcStairFlight", "Element Reclassify"]);
   });
 });

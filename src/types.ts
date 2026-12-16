@@ -151,7 +151,9 @@ export interface StairInheritedProperty {
   parentPropertyId?: number;
   existingValue?: string;
   existingPropertyId?: number;
-  action: "Inherit" | "Already Matches" | "Kept (differs from parent)" | "Parent Missing";
+  /** Property set the existing value was found in; differs from propertySet when it must be moved. */
+  existingPropertySet?: string;
+  action: "Inherit" | "Already Matches" | "Kept (differs from parent)" | "Parent Missing" | "Move to Mapping Set";
 }
 
 export interface StairGeometryEvidence {
@@ -231,7 +233,18 @@ export interface StairRepairReport {
   conversions: Array<{ expressId: number; globalId: string; name: string; oldEntity: string; newEntity: string }>;
   changes: Array<{ expressId: number; name: string; field: StairFieldName; oldValue: string; newValue: number; source: StairValueSource }>;
   inheritedPropertiesWritten: number;
-  propertyChanges: Array<{ expressId: number; name: string; propertySet: string; property: StairInheritedPropertyName; oldValue: string; newValue: string; parentStairId: number }>;
+  propertyChanges: Array<{
+    expressId: number;
+    name: string;
+    propertySet: string;
+    property: StairInheritedPropertyName;
+    oldValue: string;
+    newValue: string;
+    parentStairId: number;
+    /** parent: copied from the IfcStair; user: typed in the app; moved: existing value moved to the mapping's set. */
+    source: "parent" | "user" | "moved";
+    fromPropertySet?: string;
+  }>;
   blockers: StairBlocker[];
   validation: ValidationResult;
 }
@@ -241,4 +254,99 @@ export interface StairRepairResult {
   ifcBytes?: ArrayBuffer;
   outputFilename: string;
   report: StairRepairReport;
+}
+
+// ----- Element Reclassify -----
+
+export type ReclassifyAnswers = Record<string, string>;
+
+export interface ReclassifyEntityCount {
+  entity: string;
+  label: string;
+  count: number;
+}
+
+export interface ReclassifyElementRow {
+  expressId: number;
+  globalId: string;
+  name: string;
+  objectType: string;
+  predefinedType: string;
+  classification: string;
+  layer: string;
+  typeName: string;
+  material: string;
+  storey: string;
+  tag: string;
+  /** "PropertySet.Property" -> value text, for the property filter. */
+  properties: Record<string, string>;
+}
+
+export interface ReclassifyPreviewRow {
+  existing: string;
+  result: string;
+  state: "changed" | "new" | "kept" | "question";
+}
+
+export interface ReclassifyPreviewElement {
+  expressId: number;
+  name: string;
+  globalId: string;
+  rows: ReclassifyPreviewRow[];
+}
+
+export interface ReclassifyQuestion {
+  id: string;
+  /** mismatch: not in the accepted list; optional: no value yet; unconvertible: value is not of the mapping's type. */
+  kind: "mismatch" | "optional" | "unconvertible";
+  property: string;
+  propertySet: string;
+  existingValue?: string;
+  message: string;
+  note?: string;
+  options: string[];
+  valueType: string;
+  unit: string;
+  required: boolean;
+  elementIds: number[];
+}
+
+export interface ReclassifyPreview {
+  targetKey: string;
+  component: string;
+  entity: string;
+  subType: string;
+  mainSet: string;
+  dimensionSet: string;
+  lengthUnit: string;
+  elements: ReclassifyPreviewElement[];
+  questions: ReclassifyQuestion[];
+  notFixed: Array<{ expressId: number; name: string; reason: string }>;
+  /** Required questions that still need an answer. */
+  unanswered: string[];
+}
+
+export interface ReclassifyMove {
+  from: string;
+  to: string;
+}
+
+export interface ReclassifyReport {
+  originalFilename: string;
+  outputFilename: string;
+  component: string;
+  targetEntity: string;
+  subType: string;
+  converted: Array<{ expressId: number; globalId: string; name: string; oldEntity: string; newEntity: string; moves: ReclassifyMove[] }>;
+  notFixed: Array<{ expressId: number; name: string; reason: string }>;
+  validation: ValidationResult;
+}
+
+export interface ReclassifyResult {
+  ifcText: string;
+  ifcBytes?: ArrayBuffer;
+  outputFilename: string;
+  report: ReclassifyReport;
+  /** Inspection of the fixed file, so the next batch starts from it. */
+  inspection?: IfcInspection;
 }
